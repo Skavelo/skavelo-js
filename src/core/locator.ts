@@ -159,9 +159,13 @@ function findByAriaRoleAndName(role: string, name: string): Element | null {
     }
   }
 
+  const all = document.querySelectorAll(selector ? `[role="${role}"], ${selector}` : `[role="${role}"]`);
+  // A tab or link showing a count after its name, like "Tickets 0".
+  const counted = onlyCounted(all, name, computedAriaLabel);
+  if (counted) return counted;
   // A card, like a template picker's button holding a title, a description and a badge: its name
   // is all of that, so it's found by its title.
-  return onlyCard(document.querySelectorAll(selector ? `[role="${role}"], ${selector}` : `[role="${role}"]`), name);
+  return onlyCard(all, name);
 }
 
 /**
@@ -226,9 +230,28 @@ function cardTitle(el: Element): string | null {
  * Names compare without case, extra spaces, a required field's star or trailing dots: "Email
  * address *" is Email address, and "Name your journey..." (as older maps recorded it) is Name your journey.
  */
+const normName = (v: string) =>
+  v.replace(/\s+/g, ' ').replace(/\s*\*$/, '').replace(/\s*(\.{3}|\u2026)$/, '').trim().toLowerCase();
+
 function sameName(a: string, b: string): boolean {
-  const norm = (v: string) => v.replace(/\s+/g, ' ').replace(/\s*\*$/, '').replace(/\s*(\.{3}|\u2026)$/, '').trim().toLowerCase();
-  return norm(a) === norm(b);
+  return normName(a) === normName(b);
+}
+
+/** A name without the count a tab or link shows after it: "Tickets 0", "Tickets0" and "Team (4)" lose it. */
+function withoutCount(v: string): string {
+  return normName(v).replace(/\s*\(?\d+\)?$/, '').trim();
+}
+
+/**
+ * The one control whose name matches but for a count after it, like a step's **Tickets** and a
+ * tab reading "Tickets 0", or a learned "Team 4" that's "Team 5" now. Counts change as data does.
+ * Only when nothing has the name exactly, and never a guess: with two that fit, it finds neither.
+ */
+export function onlyCounted(candidates: Iterable<Element>, name: string, nameOf: (el: Element) => string): Element | null {
+  const want = withoutCount(name);
+  if (want.length < 3 || !/\p{L}/u.test(want)) return null;
+  const found = Array.from(candidates).filter((el) => usable(el) && withoutCount(nameOf(el)) === want);
+  return found.length === 1 ? found[0] : null;
 }
 
 function computedAriaLabel(el: Element): string {
@@ -327,6 +350,9 @@ function findByText(text: string): Element | null {
     const elText = el.innerText?.trim().toLowerCase();
     if (elText === normalised && isInteractiveLike(el) && usable(el)) return el;
   }
+  const controls = Array.from(document.querySelectorAll<HTMLElement>('button, a, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="option"]'));
+  const counted = onlyCounted(controls, text, (el) => (el as HTMLElement).innerText ?? el.textContent ?? '');
+  if (counted) return counted;
   return onlyCard(document.querySelectorAll('button, a, [role="button"], [role="link"], [role="option"], [role="tab"], [role="menuitem"]'), text);
 }
 

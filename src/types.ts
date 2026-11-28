@@ -293,6 +293,8 @@ export interface DoPayload {
   summary: string;
   /** The values filled in, shown to the user before approval. */
   inputs: Record<string, unknown>;
+  /** What the records some inputs point at are called, like { id: 'Maya Brooks' } for at_813. */
+  labels?: Record<string, string>;
   /** Built by the server from the skill's settings: always a path on the same site. */
   request: { method: string; path: string; body?: Record<string, unknown> };
 }

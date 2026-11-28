@@ -1,5 +1,5 @@
 import type { ThemeCfg, FeedbackRating, Suggestion, HistoryItem, HistoryMessage } from '../types';
-import { displayValue } from './action-values';
+import { displayInput } from './action-values';
 
 const FONT = `'Instrument Sans', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif`;
 
@@ -1426,12 +1426,12 @@ export class Widget {
    * An action Skavelo proposes, shown with exactly what it will send. Nothing runs until the
    * visitor clicks Run action; the outcome replaces the buttons.
    */
-  addActionCard(action: { summary: string; skillName: string; inputs: Record<string, unknown> }, run: () => Promise<{ ok: boolean; message: string }>, cancel: () => void) {
+  addActionCard(action: { summary: string; skillName: string; inputs: Record<string, unknown>; labels?: Record<string, string> }, run: () => Promise<{ ok: boolean; message: string }>, cancel: () => void) {
     const msg = this.addMessage(action.summary, 'assistant');
     const card = document.createElement('div');
     card.className = 'sk-action';
     const rows = Object.entries(action.inputs)
-      .map(([k, v]) => `<dt>${escapeHtml(labelFor(k))}</dt><dd>${escapeHtml(displayValue(v))}</dd>`)
+      .map(([k, v]) => `<dt>${escapeHtml(labelFor(k))}</dt><dd>${escapeHtml(displayInput(v, action.labels?.[k]))}</dd>`)
       .join('');
     card.innerHTML = `
       <div class="sk-action-name">${escapeHtml(action.skillName)}</div>
