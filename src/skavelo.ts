@@ -972,9 +972,14 @@ export class SkavelInstance {
   // saved right away so a click that triggers a full page load resumes on the next step.
   private onTargetDone = () => {
     if (!this.showMode) return;
+    // A field's step ends on change, which fires as the field loses focus: often because the
+    // visitor is pressing the next step's button, like Save. That click lands a moment later, so
+    // the next step is watched straight away. After a click, the page gets a moment to change.
+    const field = this.watched?.type === 'change';
     this.unwatchTarget();
     if (this.showMode.advance()) {
-      setTimeout(() => this.renderStep(), 300);
+      if (field) this.renderStep();
+      else setTimeout(() => this.renderStep(), 300);
     } else {
       this.finishWalkthrough();
     }
