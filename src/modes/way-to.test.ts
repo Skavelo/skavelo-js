@@ -54,4 +54,12 @@ describe('wayTo', () => {
     const agent = link('/agents/2355', 'Support agent');
     expect(wayTo('/agents/:id/targeting')?.el).toBe(agent);
   });
+
+  it('names a card by its heading, not all of its text run together', () => {
+    const card = link(
+      '/event/events/ev_303',
+      '<span>Meetup</span><h3>Product Design Meetup</h3><p>Fri, Dec 4, 05:30 PM</p><p>Brooklyn Navy Yard</p>',
+    );
+    expect(wayTo('/event/events/:id')).toEqual({ el: card, label: 'Product Design Meetup' });
+  });
 });

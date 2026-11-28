@@ -537,6 +537,8 @@ export class SkavelInstance {
       ...pageSignalsOrNothing(),
       // On a phone the sidebar is usually behind a menu button, so answers say to open it.
       ...(currentDevice() === 'mobile' ? { device: 'mobile' as const } : {}),
+      // So "next Tuesday at 2pm" becomes the visitor's Tuesday in an action's inputs.
+      ...(browserTimeZone() ? { timeZone: browserTimeZone() } : {}),
     };
     const stream = this.widget.beginStream();
 
@@ -1044,5 +1046,14 @@ export class SkavelInstance {
     this.handlers.get(event.type)?.forEach((h) => {
       try { h(event); } catch {}
     });
+  }
+}
+
+/** The browser's IANA time zone, like America/New_York, or undefined where it can't be read. */
+function browserTimeZone(): string | undefined {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+  } catch {
+    return undefined;
   }
 }

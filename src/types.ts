@@ -174,6 +174,8 @@ export interface AskPayload {
   pageSignals?: PageSignals;
   /** Set on a phone-sized screen, where sidebars are usually behind a menu button. */
   device?: 'mobile';
+  /** The browser's time zone, like America/New_York, so dates in the question mean the visitor's. */
+  timeZone?: string;
 }
 
 export interface PageSignals {

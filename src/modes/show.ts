@@ -322,7 +322,7 @@ export function wayTo(pattern: string, hidden = false): { el: HTMLAnchorElement;
     const showing = isVisible(a);
     // hidden: only links that aren't showing, like the sidebar's on a phone, to find what opens them.
     if (showing === hidden) continue;
-    const label = (a.getAttribute('aria-label') || a.textContent || a.title || '').replace(/\s+/g, ' ').trim();
+    const label = linkLabel(a);
     if (!label) continue;
     const rank = exact ? 10_000 : path.length;
     if (!best || rank > best.rank) best = { el: a, label, rank };
@@ -338,6 +338,22 @@ function leadsTowards(target: string, path: string): boolean {
   const want = target.split('/');
   const have = path.split('/');
   return have.length < want.length && have.every((seg, i) => seg === want[i] || (want[i] === ':id' && isIdSegment(seg)));
+}
+
+/**
+ * What a link is called, as a person would say it: its label, else its heading when it's a card
+ * that wraps a whole block (a card's text runs its badge, title, date and place together), else
+ * its text, or the start of it when there's no heading to go by.
+ */
+function linkLabel(a: HTMLAnchorElement): string {
+  const tidy = (t: string | null | undefined) => (t ?? '').replace(/\s+/g, ' ').trim();
+  const aria = tidy(a.getAttribute('aria-label'));
+  if (aria) return aria;
+  const heading = tidy(a.querySelector('h1, h2, h3, h4, h5, h6, [role="heading"]')?.textContent);
+  if (heading) return heading;
+  const text = tidy(a.textContent);
+  if (text.length <= 60) return text || tidy(a.title);
+  return tidy(a.title) || `${text.slice(0, 60).replace(/\s+\S*$/, '')}…`;
 }
 
 /** Whether every segment of a path that stands where a pattern says :id is a record's ID. */
