@@ -2,6 +2,7 @@ import type { ShowPayload, ShowStep, SkavelEvent } from '../types';
 import { resolveLocator, isFreshEnough, findHidden, isVisible } from '../core/locator';
 import { menuButton, revealerOf, revealInstruction } from '../core/reveal';
 import { currentDevice } from '../core/targeting';
+import { isIdSegment } from '../core/ids';
 import type { SessionStore } from '../core/session';
 
 export interface StepView {
@@ -311,7 +312,8 @@ export function wayTo(pattern: string, hidden = false): { el: HTMLAnchorElement;
     } catch {
       continue;
     }
-    const exact = onPage(target, path);
+    // :id stands for a record, so a step on /events/:id isn't reached through /events/new.
+    const exact = onPage(target, path) && idsFit(target, path);
     const above = !exact && path !== '/' && leadsTowards(target, path);
     if (!exact && !above) continue;
     // A link to the page they're on gets them nowhere, like the logo while on the home page.
@@ -335,7 +337,13 @@ export function wayTo(pattern: string, hidden = false): { el: HTMLAnchorElement;
 function leadsTowards(target: string, path: string): boolean {
   const want = target.split('/');
   const have = path.split('/');
-  return have.length < want.length && have.every((seg, i) => seg === want[i] || want[i] === ':id');
+  return have.length < want.length && have.every((seg, i) => seg === want[i] || (want[i] === ':id' && isIdSegment(seg)));
+}
+
+/** Whether every segment of a path that stands where a pattern says :id is a record's ID. */
+function idsFit(pattern: string, path: string): boolean {
+  const want = pattern.split('/');
+  return path.split('/').every((seg, i) => want[i] !== ':id' || isIdSegment(seg));
 }
 
 /**

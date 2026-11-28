@@ -39,4 +39,19 @@ describe('wayTo', () => {
     link('/settings', '');
     expect(wayTo('/settings/compliance')).toBeNull();
   });
+
+  it('reaches a record’s page through a record, not through the page that creates one', () => {
+    const events = link('/event/events', 'Events');
+    link('/event/events/new', 'Create event');
+    expect(wayTo('/event/events/:id')?.el).toBe(events);
+    const summit = link('/event/events/ev_301', 'Bay Area Product Summit');
+    expect(wayTo('/event/events/:id')?.el).toBe(summit);
+  });
+
+  it('only goes towards a record’s inner page through a record', () => {
+    link('/agents/new', 'New agent');
+    expect(wayTo('/agents/:id/targeting')).toBeNull();
+    const agent = link('/agents/2355', 'Support agent');
+    expect(wayTo('/agents/:id/targeting')?.el).toBe(agent);
+  });
 });
