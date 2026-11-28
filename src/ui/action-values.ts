@@ -47,3 +47,13 @@ export function displayValue(
 function yearIn(at: Date, timeZone?: string): number {
   return Number(at.toLocaleString('en-US', { year: 'numeric', ...(timeZone ? { timeZone } : {}) }));
 }
+
+/**
+ * An input with the name of the record it points at, when Skavelo knows it: "Maya Brooks
+ * (at_813)". The ID stays, since it's what will be sent.
+ */
+export function displayInput(value: unknown, label?: string): string {
+  const shown = displayValue(value);
+  const name = label?.trim();
+  return name && name !== shown ? `${name} (${shown})` : shown;
+}
