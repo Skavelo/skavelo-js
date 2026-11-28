@@ -381,7 +381,7 @@ describe('pointing at the right control', () => {
     history.replaceState(null, '', '/agents');
     document.body.innerHTML = `
       <a href="/agents" aria-label="Skavelo home">logo</a>
-      <nav><a href="/agents">All agents</a><a href="/agents/2355-b1cf">Skavelo</a></nav>`;
+      <nav><a href="/agents">All agents</a><a href="/agents/2355b1cf-4d2e-4b8a-9c1f-7e6a5d4c3b2a">Skavelo</a></nav>`;
     expect(wayTo('/agents/:id/targeting')?.label).toBe('Skavelo');
   });
 });
