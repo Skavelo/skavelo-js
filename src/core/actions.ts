@@ -10,7 +10,7 @@ export interface ActionResult {
 
 /**
  * Sends an approved action to the customer's own API, from the page the visitor is on, with their
- * session cookies. The server only ever proposes a same-site path, and this checks it again.
+ * session (cookies, or the token from actions.headers). The server only ever proposes a same-site path, and this checks it again.
  */
 export async function runAction(action: DoPayload, cfg: ActionsCfg | undefined, fetchImpl: typeof fetch = fetch): Promise<ActionResult> {
   const { method, path, body } = action.request;
@@ -31,7 +31,7 @@ export async function runAction(action: DoPayload, cfg: ActionsCfg | undefined, 
     const res = await fetchImpl(`${base}${path}`, {
       method,
       headers,
-      credentials: 'include',
+      credentials: credentialsFor(base, headers, cfg),
       body: body ? JSON.stringify(body) : undefined,
     });
     if (res.ok) return { ok: true, message: 'Done.', detail: String(res.status) };
@@ -46,6 +46,28 @@ export async function runAction(action: DoPayload, cfg: ActionsCfg | undefined, 
   } catch {
     return { ok: false, message: "We couldn't reach the app to run this action. Please check your connection and try again.", detail: 'network error' };
   }
+}
+
+/**
+ * Whether the request carries the visitor's cookies. Same site: always, since that's their session.
+ * Another site with an Authorization header (a Supabase or Firebase app): no, the token is the
+ * session, and APIs like Supabase answer any site with "*", which browsers refuse to pair with
+ * cookies. Another site without one: yes, as a cookie session on api.yourproduct.com needs.
+ */
+export function credentialsFor(
+  base: string,
+  headers: Record<string, string>,
+  cfg: ActionsCfg | undefined,
+): RequestCredentials {
+  if (cfg?.credentials) return cfg.credentials;
+  let sameSite = true;
+  try {
+    sameSite = new URL(base, window.location.href).origin === window.location.origin;
+  } catch {
+    // An unreadable base is caught when the request is sent.
+  }
+  if (sameSite) return 'include';
+  return Object.keys(headers).some((h) => h.toLowerCase() === 'authorization') ? 'omit' : 'include';
 }
 
 /** How much of a lookup's response goes back to Skavelo. */
@@ -77,7 +99,7 @@ export async function runLookup(
   const stop = () => timeout.abort();
   signal?.addEventListener('abort', stop);
   try {
-    const res = await fetchImpl(`${base}${path}`, { method: 'GET', headers, credentials: 'include', signal: timeout.signal });
+    const res = await fetchImpl(`${base}${path}`, { method: 'GET', headers, credentials: credentialsFor(base, headers, cfg), signal: timeout.signal });
     let body = await res.text();
     try {
       body = JSON.stringify(JSON.parse(body));

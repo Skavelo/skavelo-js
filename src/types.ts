@@ -42,11 +42,17 @@ export interface SkaveloCfg {
 export interface ActionsCfg {
   /**
    * Extra headers for action requests, such as a CSRF token. Called right before each request.
-   * Cookies are always sent, so the action runs as the signed-in user.
+   * With cookies or this token, the action runs as the signed-in user.
    */
   headers?: () => Record<string, string> | Promise<Record<string, string>>;
   /** Where your API lives, if not on the same origin as the page. Default: the page's origin. */
   baseUrl?: string;
+  /**
+   * Whether requests carry the visitor's cookies. By default they do on your own site, and on
+   * another site unless headers() gives an Authorization header (as Supabase and Firebase apps do),
+   * since such APIs often refuse cookies from other sites.
+   */
+  credentials?: 'include' | 'omit' | 'same-origin';
 }
 
 export interface UserContext {
