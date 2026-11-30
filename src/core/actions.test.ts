@@ -1,5 +1,6 @@
+// @vitest-environment happy-dom
 import { describe, expect, it, vi } from 'vitest';
-import { LOOKUP_MAX_CHARS, runAction, runLookup } from './actions';
+import { LOOKUP_MAX_CHARS, credentialsFor, runAction, runLookup } from './actions';
 import type { DoPayload, LookPayload } from '../types';
 
 const action = (request: DoPayload['request']): DoPayload => ({
@@ -47,12 +48,12 @@ describe('runAction', () => {
 describe('runLookup', () => {
   const look = (path: string, method = 'GET') => ({ skillId: 'l1', skillName: 'List invoices', request: { method, path } }) as LookPayload;
 
-  it('reads with the session and headers, and compacts JSON', async () => {
+  it('reads with the token from headers, and compacts JSON', async () => {
     const fetchImpl = vi.fn(() => Promise.resolve(new Response('{\n  "invoices": [ { "id": "INV-1" } ]\n}', { status: 200 })));
     const result = await runLookup(look('/api/invoices?status=overdue'), { baseUrl: 'https://api.example.com', headers: () => ({ Authorization: 'Bearer t' }) }, undefined, fetchImpl as unknown as typeof fetch);
     expect(result).toEqual({ status: 200, body: '{"invoices":[{"id":"INV-1"}]}' });
     expect(fetchImpl).toHaveBeenCalledWith('https://api.example.com/api/invoices?status=overdue', expect.objectContaining({
-      method: 'GET', credentials: 'include', headers: { Accept: 'application/json', Authorization: 'Bearer t' },
+      method: 'GET', credentials: 'omit', headers: { Accept: 'application/json', Authorization: 'Bearer t' },
     }));
   });
 
@@ -77,5 +78,27 @@ describe('runLookup', () => {
   it('reports an unreachable app as status 0', async () => {
     const fetchImpl = vi.fn(() => Promise.reject(new TypeError('Failed to fetch')));
     expect(await runLookup(look('/api/x'), { baseUrl: 'https://a.com' }, undefined, fetchImpl as unknown as typeof fetch)).toEqual({ status: 0, body: 'The app could not be reached, or took too long.' });
+  });
+});
+
+describe('credentialsFor', () => {
+  const here = window.location.origin;
+
+  it('sends cookies on the page\'s own site, token or not', () => {
+    expect(credentialsFor(here, {}, undefined)).toBe('include');
+    expect(credentialsFor(here, { Authorization: 'Bearer t' }, undefined)).toBe('include');
+  });
+
+  it('leaves cookies out for another site given a token, as Supabase needs', () => {
+    expect(credentialsFor('https://xyz.supabase.co', { apikey: 'k', authorization: 'Bearer t' }, undefined)).toBe('omit');
+  });
+
+  it('keeps cookies for another site without a token, like a cookie session on an api subdomain', () => {
+    expect(credentialsFor('https://api.example.com', { 'X-CSRF-Token': 'abc' }, undefined)).toBe('include');
+  });
+
+  it('does what the setting says when there is one', () => {
+    expect(credentialsFor('https://xyz.supabase.co', { Authorization: 'Bearer t' }, { credentials: 'include' })).toBe('include');
+    expect(credentialsFor(here, {}, { credentials: 'omit' })).toBe('omit');
   });
 });
