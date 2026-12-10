@@ -852,6 +852,18 @@ export type AppliedTheme = ThemeCfg & { branding?: boolean };
 
 export const DEFAULT_DISCLAIMER = 'AI can make mistakes. Check important details.';
 
+/**
+ * The first name to greet a signed-in visitor by, from the name the app passed to identify: its
+ * first word, when it reads like a name. Anything with @ or digits, or that isn't one short word,
+ * gets no greeting rather than a wrong one.
+ */
+export function firstName(name: unknown): string | null {
+  if (typeof name !== 'string') return null;
+  const word = name.trim().split(/\s+/)[0] ?? '';
+  if (!word || word.length > 24 || /[@\d,;:()<>]/.test(word)) return null;
+  return word;
+}
+
 /** A link the team set, only when it's a full https address. */
 function httpsUrl(value: string | undefined): string | null {
   try {
@@ -906,6 +918,8 @@ export class Widget {
   private icon: string | undefined;
   private title = 'Help';
   private theme: AppliedTheme = {};
+  /** The signed-in visitor's first name, for the greeting in the question bar. */
+  private visitorName: string | null = null;
   private scheme: 'light' | 'dark' | null = null;
   /** What the page itself looks like, followed while no scheme is forced. */
   private pageScheme: 'light' | 'dark' | null = null;
@@ -2246,7 +2260,23 @@ export class Widget {
     link.hidden = !url;
     if (url) link.href = url;
     else link.removeAttribute('href');
+    this.renderGreeting();
     this.applyDock();
+  }
+
+  /** The signed-in visitor's name from identify, or nothing for an anonymous visitor. */
+  setVisitorName(name: unknown) {
+    this.visitorName = firstName(name);
+    this.renderGreeting();
+  }
+
+  /**
+   * Greets a signed-in visitor by first name, once, in the question bar's placeholder. Only in the
+   * widget: the name never goes to the AI. The field's label stays "Ask a question" for screen readers.
+   */
+  private renderGreeting() {
+    const name = this.theme.greetByName === false ? null : this.visitorName;
+    this.composerInput.placeholder = name ? `Hi ${name}, how can I help?` : 'Ask a question';
   }
 
   /** Forces light or dark (dashboard preview); null matches the page again. */

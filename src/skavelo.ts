@@ -148,6 +148,7 @@ export class SkavelInstance {
       },
     });
 
+    this.widget.setVisitorName(this.cfg.user?.name);
     this.restoreSession();
     this.stopWatchingUrl = watchUrl(() => this.applyTargeting());
     this.loadRemoteConfig(prefetched);
@@ -351,6 +352,7 @@ export class SkavelInstance {
 
   identify(user: UserContext): this {
     this.cfg = { ...this.cfg, user };
+    this.widget.setVisitorName(user.name);
     // Only an anonymous conversation, or this user's own, is still returned here.
     const convId = this.session.getConversationId();
     if (convId) {
