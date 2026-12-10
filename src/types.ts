@@ -58,7 +58,7 @@ export interface ActionsCfg {
 export interface UserContext {
   /** Your ID for this user. Required. */
   id: string;
-  /** Shown to your team in Conversations. Never sent to the AI. */
+  /** Shown to your team in Conversations, and its first word greets them in the widget (theme.greetByName). Never sent to the AI. */
   name?: string;
   /** Shown to your team in Conversations. Never sent to the AI. */
   email?: string;
@@ -110,6 +110,12 @@ export interface ThemeCfg {
   disclaimer?: boolean;
   disclaimerText?: string;
   disclaimerUrl?: string;
+  /**
+   * Greets a signed-in visitor by first name in the question bar ("Hi Ada, how can I help?"), using
+   * the name passed to identify. Default true; false keeps "Ask a question". Shown only in the
+   * widget: the name is never sent to the AI.
+   */
+  greetByName?: boolean;
   /**
    * How the chat panel opens on wide screens: "float" (default), or docked full height to the
    * "left" or "right" edge, over the page. Visitors can change it from the panel; their choice

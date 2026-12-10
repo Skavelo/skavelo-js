@@ -45,6 +45,8 @@ export function mountPreview(container: HTMLElement, theme: AppliedTheme, option
       onStepNext: noop, onStepBack: noop, onFeedback: noop,
     }, { preview: true });
     widget.setScheme(current.options.scheme);
+    // A sample signed-in visitor, so the input view shows the greeting when it's on.
+    widget.setVisitorName('Alex');
 
     switch (current.options.view) {
       case 'launcher':
