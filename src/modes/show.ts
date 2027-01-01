@@ -1,9 +1,11 @@
 import type { ShowPayload, ShowStep, SkavelEvent } from '../types';
-import { resolveLocator, isFreshEnough, findHidden, isVisible } from '../core/locator';
+import {
+  covered, dialogOpen, findHidden, inDialog, isFreshEnough, isVisible, partOfDialog, resolveLocator,
+} from '../core/locator';
 import { menuButton, revealerOf, revealInstruction } from '../core/reveal';
 import { currentDevice } from '../core/targeting';
 import { isIdSegment } from '../core/ids';
-import type { SessionStore } from '../core/session';
+import type { SessionStore, StepPlace } from '../core/session';
 
 export interface StepView {
   instruction: string;
@@ -24,6 +26,10 @@ export interface StepView {
    * inside the window it opens. el is that earlier control; doing it leads back to this step.
    */
   lead?: boolean;
+  /** They left the step before finishing it. Nothing is pointed at until they continue or come back. */
+  paused?: boolean;
+  /** The control is behind a dialog that opened over it: nothing to point at, and nothing is wrong. */
+  waiting?: boolean;
 }
 
 /**
@@ -38,6 +44,27 @@ export const LEAD_AFTER_MS = 1000;
  * at that link with "Open X first". The click finished the step before the app had changed page.
  */
 export const NAV_SETTLE_MS = 2500;
+
+/**
+ * How long a control that was on screen may be gone before its step counts as left. Apps redraw
+ * parts of the page and show brief loaders, which isn't the visitor closing anything.
+ */
+export const LEFT_AFTER_MS = 1500;
+
+/**
+ * How long a field's step stays open after its change. A field changes as it loses focus, also
+ * when that's because Cancel was pressed, and only what happens to the field next tells which.
+ */
+export const FIELD_HOLD_MS = 1000;
+
+/** Where a saved walkthrough was, when it's picked up on another page. */
+export interface StartAt {
+  startAt?: number;
+  messageId?: string;
+  place?: StepPlace;
+  inDialog?: boolean;
+  byHand?: boolean;
+}
 
 /**
  * Manages an active Show walkthrough. State lives in SessionStore so a walkthrough
@@ -56,6 +83,26 @@ export class ShowMode {
   private waitingForPage = false;
   /** The step during which the visitor opened the page's menu because a step pointed at it. */
   private menuOpenedAt = -1;
+  /** Whether the current step's own control has been on screen, and what came of it. */
+  private place: StepPlace | undefined;
+  /** The step's control was in a dialog, so one with the same name outside isn't it. */
+  private inDialog = false;
+  /** The step's control as last seen. */
+  private seen: Element | null = null;
+  /** When that control was first found gone; 0 while it's there. */
+  private goneAt = 0;
+  /** Picked up after a page load, so the page may still be putting itself together. */
+  private restored: boolean;
+  /** The button that opened the dialog this step is in: never the step's own control. */
+  private opener: Element | null = null;
+  /** The last step was in a dialog or opened one, so this step's control is looked for there first. */
+  private fromDialog = false;
+  /** A dialog has been open during this step, before its control was seen. */
+  private sawDialog = false;
+  /** A field's step that was just changed, until it's clear the visitor didn't cancel instead. */
+  private held: { step: number; el: Element; since: number; goneAt: number; inDialog: boolean } | null = null;
+  /** They left a step once: from then on nothing is pressed or filled in for them. */
+  byHand: boolean;
 
   readonly messageId: string | undefined;
 
@@ -63,7 +110,7 @@ export class ShowMode {
     payload: ShowPayload,
     session: SessionStore,
     emit: (e: SkavelEvent) => void,
-    opts: { startAt?: number; messageId?: string } = {},
+    opts: StartAt = {},
   ) {
     this.payload = payload;
     this.messageId = opts.messageId;
@@ -72,12 +119,16 @@ export class ShowMode {
     // A fresh walkthrough skips opening steps that only lead to the page the user is already on.
     const start = opts.startAt ?? alreadyHere(payload.steps);
     this.stepIndex = Math.min(Math.max(start, 0), payload.steps.length - 1);
+    this.place = opts.place;
+    this.inDialog = !!opts.inDialog;
+    this.byHand = !!opts.byHand;
+    this.restored = !!opts.place;
     this.persist();
   }
 
-  /** The step the visitor is on, counting from 0. */
+  /** The step the visitor is on, counting from 0. A field's step until its change has held. */
   get stepIndexNow(): number {
-    return this.stepIndex;
+    return this.held?.step ?? this.stepIndex;
   }
 
   get title(): string {
@@ -94,12 +145,13 @@ export class ShowMode {
     // Steps are written on a computer; a phone has no sidebar on screen and is tapped.
     const step = { ...current, instruction: forScreen(current.instruction) };
 
-    const { el, score } = resolveLocator(locatorsOf(step));
-    // A step from another page must not light up a look-alike here, like a contact's "Open menu"
-    // for an automation's. Links and the top bar or sidebar look the same on every page.
-    const elsewhere = !!step.pageUrlPattern && !onPage(step.pageUrlPattern)
-      && !el?.closest('a[href], nav, header, aside, [role="navigation"], [role="banner"]');
-    const found = !!el && isFreshEnough(score) && !elsewhere;
+    // A field was just changed and is gone; until it's clear why, there's nowhere to point.
+    if (this.held?.goneAt) return this.plainView(step);
+
+    const el = this.control(this.stepIndex, this.inDialog);
+    const found = !!el;
+    const gone = el ? this.reach(el) : this.missing(step);
+    if (gone) return gone;
 
     // The control is a sidebar or top bar link that a phone layout keeps behind its menu: open the
     // menu, rather than going to the page the step was recorded on. Those links work from any page.
@@ -141,11 +193,16 @@ export class ShowMode {
     // layout keeps behind a menu button: point at the button that shows it.
     // Waits like a lead: right after a step is reached, its control may still be on its way in.
     const tucked = found || this.msUntilLead() > 0 ? null : this.hiddenTarget(step);
-    const reveal = tucked ? revealerOf(tucked) : null;
+    // In a dialog the app keeps on the page while it's closed, the step that opens it comes first.
+    const inClosed = !!tucked && this.stepIndex > 0 && partOfDialog(tucked);
+    const reveal = tucked && !inClosed ? revealerOf(tucked) : null;
     if (reveal) return this.revealView(step, reveal);
 
     // On the right page, but the control is behind something an earlier step opens.
     const lead = !found && this.msUntilLead() === 0 ? this.wayIn() : null;
+    // What the earlier step opened was closed before this step's control was seen, and there's no
+    // button on screen to open it again.
+    if (!found && !lead && this.closedEarly() && this.msUntilClosed() === 0) return this.pause();
     if (lead) {
       this.emit({ type: 'step', stepIndex: this.stepIndex, stepInstruction: step.instruction, elementFound: true });
       return {
@@ -198,7 +255,117 @@ export class ShowMode {
     };
   }
 
-  /** The step's control hidden on this page, or, for a step on another page, a hidden link there. */
+  /** The control for a step, if it's on screen and the one meant. */
+  private control(index: number, mustBeInDialog: boolean): Element | null {
+    const step = this.payload.steps[index];
+    const now = index === this.stepIndex;
+    const find = (inside: boolean) => resolveLocator(locatorsOf(step), { inDialog: inside, not: now ? this.opener : null });
+    const first = find(mustBeInDialog || (now && this.fromDialog));
+    const { el, score } = first.el || mustBeInDialog ? first : find(false);
+    return el && isFreshEnough(score) && !lookAlike(step, el) ? el : null;
+  }
+
+  /** The step's control is on screen. */
+  private reach(el: Element): null {
+    const inside = inDialog(el);
+    const changed = this.place !== 'reached' || this.inDialog !== inside;
+    this.place = 'reached';
+    this.inDialog = inside;
+    this.seen = el;
+    this.goneAt = 0;
+    this.restored = false;
+    if (changed) this.persist();
+    return null;
+  }
+
+  /**
+   * The step's control isn't on screen. When it was before, they closed what it's in or went
+   * somewhere else: after a moment the walkthrough pauses, rather than sending them anywhere.
+   * Null when the control was never there, or they asked to be led back to it.
+   */
+  private missing(step: ShowStep): StepView | null {
+    if (this.place === 'paused') return this.pausedView();
+    if (this.place !== 'reached') {
+      this.sawDialog ||= dialogOpen();
+      return null;
+    }
+    if (this.seen && covered(this.seen)) {
+      this.goneAt = 0;
+      return { ...this.plainView(step), waiting: true };
+    }
+    this.goneAt ||= Date.now();
+    // Gone as the last step's click took effect, like a menu closing behind the link they chose:
+    // it was on its way out, and they never got to this step.
+    if (!this.inDialog && this.advancedAt && this.goneAt - this.advancedAt < LEAD_AFTER_MS) {
+      this.place = undefined;
+      this.goneAt = 0;
+      this.persist();
+      return null;
+    }
+    return this.msUntilLeft() > 0 ? this.plainView(step) : this.pause();
+  }
+
+  private pause(): StepView {
+    this.place = 'paused';
+    this.byHand = true;
+    this.goneAt = 0;
+    this.persist();
+    return this.pausedView();
+  }
+
+  private pausedView(): StepView {
+    return {
+      instruction: `Looks like you left step ${this.stepIndex + 1} of ${this.payload.steps.length}. Do you want to continue from there?`,
+      stepIndex: this.stepIndex,
+      total: this.payload.steps.length,
+      el: null,
+      paused: true,
+    };
+  }
+
+  /** The step's words with nothing pointed at. */
+  private plainView(step: ShowStep): StepView {
+    return {
+      instruction: step.instruction,
+      ...(step.title ? { heading: step.title } : {}),
+      stepIndex: this.stepIndex,
+      total: this.payload.steps.length,
+      el: null,
+    };
+  }
+
+  /** They chose to go on after a pause: lead them back to the step they left. */
+  resume(): void {
+    if (this.place !== 'paused') return;
+    this.place = 'returning';
+    // Nothing is on its way in, so an earlier step's control can be offered straight away.
+    this.stepSince = 0;
+    this.menuOpenedAt = -1;
+    this.persist();
+  }
+
+  /**
+   * Something an earlier step opened was there, or should have been, and isn't now. Without that,
+   * a control that can't be found is just that, and the step says so.
+   */
+  private closedEarly(): boolean {
+    if (this.place === 'returning' || dialogOpen()) return false;
+    return this.sawDialog || !!this.opener || !!this.openerStep()?.opens;
+  }
+
+  /** The nearest earlier step that isn't a field: fields sit beside a control, buttons open what it's in. */
+  private openerStep(): ShowStep | undefined {
+    return this.payload.steps.slice(0, this.stepIndex).reverse().find((s) => !isField(s));
+  }
+
+  private msUntilClosed(now = Date.now()): number {
+    return Math.max(0, this.stepSince + NAV_SETTLE_MS - now);
+  }
+
+  private msUntilLeft(now = Date.now()): number {
+    return this.goneAt ? Math.max(0, this.goneAt + (this.restored ? NAV_SETTLE_MS : LEFT_AFTER_MS) - now) : 0;
+  }
+
   /** Points at the button that shows a hidden control, then tells them the step itself. */
   private revealView(step: ShowStep, reveal: { el: Element; label: string }): StepView {
     this.emit({ type: 'step', stepIndex: this.stepIndex, stepInstruction: step.instruction, elementFound: true });
@@ -213,6 +380,7 @@ export class ShowMode {
     };
   }
 
+  /** The step's control hidden on this page, or, for a step on another page, a hidden link there. */
   private hiddenTarget(step: ShowStep): Element | null {
     if (step.pageUrlPattern && !onPage(step.pageUrlPattern)) return wayTo(step.pageUrlPattern, true)?.el ?? null;
     return findHidden(locatorsOf(step));
@@ -230,11 +398,22 @@ export class ShowMode {
 
   /**
    * Milliseconds before the current step should be looked at again with nothing found: the wait
-   * for a lead, or for the page a followed link opens. 0 when there's nothing to wait for.
+   * for a lead, for the page a followed link opens, for a control that was there to come back, or
+   * for a changed field to hold. 0 when there's nothing to wait for.
    */
   msUntilRecheck(now = Date.now()): number {
     const page = this.waitingForPage ? Math.max(0, this.advancedAt + NAV_SETTLE_MS - now) : 0;
-    return Math.max(this.msUntilLead(now), page);
+    if (this.held || this.goneAt) return Math.max(this.msUntilHeld(now), this.msUntilLeft(now));
+    if (this.place === 'paused') return 0;
+    const closed = this.place !== 'reached' && this.closedEarly() ? this.msUntilClosed(now) : 0;
+    return Math.max(this.msUntilLead(now), page, closed);
+  }
+
+  /** Milliseconds before a changed field has to be looked at again; 0 when none was just changed. */
+  msUntilHeld(now = Date.now()): number {
+    if (!this.held) return 0;
+    const { since, goneAt } = this.held;
+    return Math.max(1, (goneAt ? goneAt + LEFT_AFTER_MS : since + FIELD_HOLD_MS) - now);
   }
 
   /** Milliseconds before a missing control may be led to through an earlier step; 0 once it may. */
@@ -242,16 +421,17 @@ export class ShowMode {
     return Math.max(0, this.stepSince + LEAD_AFTER_MS - now);
   }
 
-  /** The nearest earlier step whose control is on screen here, and its instruction. */
+  /**
+   * The step that opens what this one is in, when its control is on screen here, and its
+   * instruction. No step before that one unless they asked to be led back: an older step, like the
+   * sidebar link it all started from, would send them the wrong way.
+   */
   private wayIn(): { el: Element; instruction: string } | null {
     for (let i = this.stepIndex - 1; i >= 0; i--) {
       const earlier = this.payload.steps[i];
-      const { el, score } = resolveLocator(locatorsOf(earlier));
-      if (!el || !isFreshEnough(score)) continue;
-      // A look-alike from another page doesn't count, except links and the top bar or sidebar.
-      const elsewhere = !!earlier.pageUrlPattern && !onPage(earlier.pageUrlPattern)
-        && !el.closest('a[href], nav, header, aside, [role="navigation"], [role="banner"]');
-      if (!elsewhere) return { el, instruction: forScreen(earlier.instruction) };
+      const el = this.control(i, false);
+      if (el && !leadsHere(el)) return { el, instruction: forScreen(earlier.instruction) };
+      if (this.place !== 'returning' && !isField(earlier)) return null;
     }
     return null;
   }
@@ -259,25 +439,126 @@ export class ShowMode {
   /** The step at which a phone's hidden navigation couldn't be opened, or -1. */
   menuMissingAt = -1;
 
-  /** Returns false when the walkthrough just finished. */
-  advance(): boolean {
+  /**
+   * Returns false when the walkthrough just finished. by: the control they used, when it was that
+   * and not Next in the widget.
+   */
+  advance(by?: Element): boolean {
+    this.settle();
     this.emit({ type: 'step_complete', stepIndex: this.stepIndex });
     if (this.stepIndex + 1 >= this.payload.steps.length) {
       this.session.setWalkthrough(undefined);
       this.emit({ type: 'walkthrough_complete', workflowId: this.payload.workflowId });
       return false;
     }
-    this.stepIndex++;
-    this.stepSince = Date.now();
+    const opens = this.payload.steps[this.stepIndex].opens === 'dialog' || by?.getAttribute('aria-haspopup') === 'dialog';
+    this.moveTo(this.stepIndex + 1);
+    if (opens) {
+      this.fromDialog = true;
+      this.opener = by ?? null;
+    }
     this.advancedAt = this.stepSince;
     this.persist();
     return true;
   }
 
+  /**
+   * A field's change, which also fires when it loses focus to Cancel. The next step shows at once,
+   * since its button may be what they're pressing, but the field's step isn't counted as done
+   * until checkField sees that the field stayed, or they did the next step.
+   */
+  fieldDone(el: Element): void {
+    this.settle();
+    const held = { step: this.stepIndex, el, since: Date.now(), goneAt: 0, inDialog: this.inDialog };
+    if (this.stepIndex + 1 < this.payload.steps.length) {
+      this.moveTo(this.stepIndex + 1);
+      this.advancedAt = this.stepSince;
+    }
+    this.held = held;
+    this.persist();
+  }
+
+  /**
+   * Looks again at a field that was just changed. Still there after a moment: its step is done.
+   * Gone with nothing of the next step to show for it: they cancelled, and its step is where they
+   * left. Returns true when that finished the walkthrough.
+   */
+  checkField(): boolean {
+    const held = this.held;
+    if (!held) return false;
+    const now = Date.now();
+    const last = held.step === this.stepIndex;
+    // Behind a "Discard changes?": wait for their answer.
+    if (covered(held.el)) {
+      held.since = now;
+      held.goneAt = 0;
+      return false;
+    }
+    if (this.control(held.step, held.inDialog)) {
+      held.goneAt = 0;
+      if (now - held.since < FIELD_HOLD_MS) return false;
+      if (last) return this.finishField();
+      this.settle();
+      this.persist();
+      return false;
+    }
+    if (last) {
+      // The step is still the field's own, so it's left like any other.
+      this.held = null;
+      return false;
+    }
+    if (this.control(this.stepIndex, held.inDialog)) {
+      this.settle();
+      this.persist();
+      return false;
+    }
+    held.goneAt ||= now;
+    if (now - held.goneAt < LEFT_AFTER_MS) return false;
+    this.held = null;
+    this.moveTo(held.step);
+    this.inDialog = held.inDialog;
+    this.pause();
+    return false;
+  }
+
+  /** The form holding a just changed field was sent: the field is done, wherever it goes now. */
+  formSent(form: Element): boolean {
+    if (!this.held || !form.contains(this.held.el)) return false;
+    if (this.held.step === this.stepIndex) return this.finishField();
+    this.settle();
+    this.persist();
+    return false;
+  }
+
+  private finishField(): boolean {
+    this.held = null;
+    return !this.advance();
+  }
+
+  /** Counts a just changed field's step as done. */
+  private settle() {
+    const held = this.held;
+    this.held = null;
+    if (held && held.step !== this.stepIndex) this.emit({ type: 'step_complete', stepIndex: held.step });
+  }
+
+  private moveTo(index: number) {
+    this.fromDialog = index > this.stepIndex && this.inDialog;
+    this.stepIndex = index;
+    this.stepSince = Date.now();
+    this.place = undefined;
+    this.inDialog = false;
+    this.seen = null;
+    this.goneAt = 0;
+    this.restored = false;
+    this.opener = null;
+    this.sawDialog = false;
+  }
+
   back(): void {
     if (this.stepIndex === 0) return;
-    this.stepIndex--;
-    this.stepSince = Date.now();
+    this.held = null;
+    this.moveTo(this.stepIndex - 1);
     this.persist();
   }
 
@@ -285,14 +566,39 @@ export class ShowMode {
     this.emit({
       type: 'walkthrough_abandon',
       workflowId: this.payload.workflowId,
-      atStep: this.stepIndex,
+      atStep: this.stepIndexNow,
     });
     this.session.setWalkthrough(undefined);
   }
 
   private persist() {
-    this.session.setWalkthrough({ payload: this.payload, stepIndex: this.stepIndex, messageId: this.messageId });
+    // A page load while a field's change is unsettled picks up at the field.
+    const held = this.held;
+    const place = held ? 'reached' : this.place;
+    this.session.setWalkthrough({
+      payload: this.payload,
+      stepIndex: this.stepIndexNow,
+      messageId: this.messageId,
+      ...(place ? { place } : {}),
+      ...((held ? held.inDialog : this.inDialog) ? { inDialog: true } : {}),
+      ...(this.byHand ? { byHand: true } : {}),
+    });
   }
+}
+
+/**
+ * A step from another page must not light up a look-alike here, like a contact's "Open menu" for
+ * an automation's. Links and the top bar or sidebar look the same on every page.
+ */
+function lookAlike(step: ShowStep, el: Element): boolean {
+  return !!step.pageUrlPattern && !onPage(step.pageUrlPattern)
+    && !el.closest('a[href], nav, header, aside, [role="navigation"], [role="banner"]');
+}
+
+/** A link to the page they're on, which gets them nowhere. One like href="#" is really a button. */
+function leadsHere(el: Element): boolean {
+  const a = el.closest<HTMLAnchorElement>('a[href]');
+  return !!a && !a.getAttribute('href')!.startsWith('#') && samePage(a.href, location.href);
 }
 
 /**
@@ -422,6 +728,15 @@ function startHere(steps: ShowStep[]): number {
 }
 
 const FIELD_WORDS = /^(field|fields|box|input)\b/i;
+
+const FIELD_LOCATOR = /^(textbox|searchbox|combobox|spinbutton|checkbox|radio|switch)::/;
+
+/** Whether a step is filling something in rather than pressing something. */
+function isField(step: ShowStep): boolean {
+  return step.value !== undefined
+    || locatorsOf(step).some((l) => l.type === 'aria' && FIELD_LOCATOR.test(l.value))
+    || FIELD_WORDS.test(step.instruction.match(/\*\*.+?\*\*\s*(\w+)?/)?.[1] ?? '');
+}
 
 /**
  * How to find a step's control. Learned steps carry locators from the product map; a step the

@@ -6,12 +6,23 @@ const SCORE_THRESHOLD = 0.5;
  * Resolves a ranked set of locators to a live DOM element.
  * Returns null and a score below the threshold if no reliable match is found —
  * callers should mark the step stale rather than highlight the wrong element.
+ *
+ * inDialog: the control belongs to a dialog, so one with the same name outside doesn't count.
+ * not: a control that can't be the one, like the button that opened the dialog it's in.
  */
-export function resolveLocator(locators: Locator[]): { el: Element | null; score: number } {
+export function resolveLocator(
+  locators: Locator[],
+  where: { inDialog?: boolean; not?: Element | null } = {},
+): { el: Element | null; score: number } {
   const sorted = [...locators].sort((a, b) => b.score - a.score);
+  const allowed: Usable = (el) => el !== where.not && usable(el);
+  // A modal that leaves the page behind it unmarked still covers it, so its own control comes first.
+  const modal = topModal();
 
   for (const loc of sorted) {
-    const el = findByLocator(loc);
+    const el = where.inDialog
+      ? findByLocator(loc, (e) => inDialog(e) && allowed(e))
+      : ((modal && shownOnly(findByLocator(loc, (e) => modal.contains(e) && allowed(e)))) ?? findByLocator(loc, allowed));
     if (el && isVisible(el)) {
       return { el, score: loc.score };
     }
@@ -19,6 +30,8 @@ export function resolveLocator(locators: Locator[]): { el: Element | null; score
 
   return { el: null, score: 0 };
 }
+
+const shownOnly = (el: Element | null) => (el && isVisible(el) ? el : null);
 
 /**
  * The step's control when it's in the page but not showing, like a sidebar link a phone layout
@@ -42,6 +55,8 @@ export function isFreshEnough(score: number): boolean {
  * inert, and may hold a button with the same name as the dialog's own, like a page's **Add
  * suggestion** behind the dialog's **Add suggestion**. Anything inert is out of reach too.
  */
+type Usable = (el: Element) => boolean;
+
 function usable(el: Element): boolean {
   if (el.closest('[inert]')) return false;
   return !modalOpen() || !el.closest('[aria-hidden="true"]');
@@ -60,39 +75,94 @@ function modalOpen(): boolean {
   );
 }
 
+const DIALOG = '[role="dialog"], [role="alertdialog"], dialog';
+
+/** The dialog open on top that says the page behind it is out of reach, if there is one. */
+function topModal(): Element | null {
+  const open = Array.from(document.querySelectorAll(DIALOG)).filter((d) => isModal(d) && !putAway(d) && showing(d));
+  return open[open.length - 1] ?? null;
+}
+
+function isModal(d: Element): boolean {
+  if (d.getAttribute('aria-modal') === 'true') return true;
+  try {
+    return d.matches('dialog:modal');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Hidden from the user as a whole, like a closed dialog an app keeps on the page. A list or menu
+ * opened from the dialog hides the rest of the page too, dialog included, without closing it.
+ */
+function putAway(d: Element): boolean {
+  if (!d.closest('[aria-hidden="true"], [inert]')) return false;
+  return !Array.from(document.querySelectorAll('[role="listbox"], [role="menu"]')).some(
+    (l) => !l.closest('[aria-hidden="true"], [inert]') && isVisible(l),
+  );
+}
+
+/** A dialog's outer element is often an empty wrapper with no size of its own; what's in it shows. */
+function showing(d: Element): boolean {
+  return isVisible(d) || Array.from(d.querySelectorAll('button, input, a[href], h1, h2, h3')).some(isVisible);
+}
+
+/** Whether a control is inside a dialog that's open. */
+export function inDialog(el: Element): boolean {
+  const d = el.closest(DIALOG);
+  return !!d && !putAway(d);
+}
+
+/** Whether a control is part of a dialog, open or not. */
+export function partOfDialog(el: Element): boolean {
+  return !!el.closest(DIALOG);
+}
+
+/** Whether any dialog is open on the page. */
+export function dialogOpen(): boolean {
+  return Array.from(document.querySelectorAll(DIALOG)).some((d) => !putAway(d) && showing(d));
+}
+
+/** Still where it was, but behind a dialog that opened over it, like "Discard changes?". */
+export function covered(el: Element): boolean {
+  return el.isConnected && isVisible(el) && !usable(el) && modalOpen();
+}
+
 /** The first element for a selector that the user can reach. */
-function first(selector: string): Element | null {
+function first(selector: string, usable: Usable): Element | null {
   return Array.from(document.querySelectorAll(selector)).find(usable) ?? null;
 }
 
-function findByLocator(loc: Locator): Element | null {
+// Each search below takes which controls count (usable), so a caller can narrow it to a dialog.
+function findByLocator(loc: Locator, ok: Usable = usable): Element | null {
   try {
     switch (loc.type) {
       case 'aria': {
         // Format: "role::name"
         const [role, ...nameParts] = loc.value.split('::');
         const name = nameParts.join('::');
-        return findByAriaRoleAndName(role, name);
+        return findByAriaRoleAndName(role, name, ok);
       }
       case 'testid':
         return (
-          first(`[data-testid="${CSS.escape(loc.value)}"]`) ??
-          first(`[data-cy="${CSS.escape(loc.value)}"]`) ??
-          first(`[data-test="${CSS.escape(loc.value)}"]`)
+          first(`[data-testid="${CSS.escape(loc.value)}"]`, ok) ??
+          first(`[data-cy="${CSS.escape(loc.value)}"]`, ok) ??
+          first(`[data-test="${CSS.escape(loc.value)}"]`, ok)
         );
       case 'text':
-        return findByText(loc.value);
+        return findByText(loc.value, ok);
       case 'attr': {
         // Format: "attr=value"
         const eqIdx = loc.value.indexOf('=');
         if (eqIdx < 0) return null;
         const attr = loc.value.slice(0, eqIdx);
         const val = loc.value.slice(eqIdx + 1);
-        if (attr === 'href') return findByDestination(val);
-        return first(`[${CSS.escape(attr)}="${CSS.escape(val)}"]`);
+        if (attr === 'href') return findByDestination(val, ok);
+        return first(`[${CSS.escape(attr)}="${CSS.escape(val)}"]`, ok);
       }
       case 'css':
-        return first(loc.value);
+        return first(loc.value, ok);
       default:
         return null;
     }
@@ -105,7 +175,7 @@ function findByLocator(loc: Locator): Element | null {
  * A link to the page learning saw it go to, like /settings/billing or /invoices/:id, whatever its
  * label says here. One that's showing wins over one tucked in a closed menu.
  */
-function findByDestination(pattern: string): Element | null {
+function findByDestination(pattern: string, usable: Usable): Element | null {
   const trim = (p: string) => p.replace(/\/+$/, '') || '/';
   const [path, hash = ''] = pattern.split('#');
   const re = (p: string) =>
@@ -127,9 +197,9 @@ function findByDestination(pattern: string): Element | null {
   return hidden;
 }
 
-function findByAriaRoleAndName(role: string, name: string): Element | null {
+function findByAriaRoleAndName(role: string, name: string, usable: Usable): Element | null {
   // aria-label match
-  const byLabel = first(`[role="${role}"][aria-label="${CSS.escape(name)}"]`);
+  const byLabel = first(`[role="${role}"][aria-label="${CSS.escape(name)}"]`, usable);
   if (byLabel) return byLabel;
 
   // aria-labelledby match — look for elements whose referenced label contains the name
@@ -161,18 +231,18 @@ function findByAriaRoleAndName(role: string, name: string): Element | null {
 
   const all = document.querySelectorAll(selector ? `[role="${role}"], ${selector}` : `[role="${role}"]`);
   // A tab or link showing a count after its name, like "Tickets 0".
-  const counted = onlyCounted(all, name, computedAriaLabel);
+  const counted = onlyCounted(all, name, computedAriaLabel, usable);
   if (counted) return counted;
   // A card, like a template picker's button holding a title, a description and a badge: its name
   // is all of that, so it's found by its title.
-  return onlyCard(all, name);
+  return onlyCard(all, name, usable);
 }
 
 /**
  * The one card on screen with this title. Only a last resort, when no control has the name
  * exactly, and never a guess: with two cards titled Upgrade, it finds neither.
  */
-function onlyCard(candidates: Iterable<Element>, name: string): Element | null {
+function onlyCard(candidates: Iterable<Element>, name: string, usable: Usable): Element | null {
   const found = Array.from(candidates).filter((el) => usable(el) && isVisible(el) && titled(el, name));
   return found.length === 1 ? found[0] : null;
 }
@@ -247,10 +317,10 @@ function withoutCount(v: string): string {
  * tab reading "Tickets 0", or a learned "Team 4" that's "Team 5" now. Counts change as data does.
  * Only when nothing has the name exactly, and never a guess: with two that fit, it finds neither.
  */
-export function onlyCounted(candidates: Iterable<Element>, name: string, nameOf: (el: Element) => string): Element | null {
+export function onlyCounted(candidates: Iterable<Element>, name: string, nameOf: (el: Element) => string, ok: Usable = usable): Element | null {
   const want = withoutCount(name);
   if (want.length < 3 || !/\p{L}/u.test(want)) return null;
-  const found = Array.from(candidates).filter((el) => usable(el) && withoutCount(nameOf(el)) === want);
+  const found = Array.from(candidates).filter((el) => ok(el) && withoutCount(nameOf(el)) === want);
   return found.length === 1 ? found[0] : null;
 }
 
@@ -341,7 +411,7 @@ function nearbyLabel(el: Element): string {
   return '';
 }
 
-function findByText(text: string): Element | null {
+function findByText(text: string, usable: Usable): Element | null {
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
   const normalised = text.toLowerCase().trim();
   let node: Node | null;
@@ -351,9 +421,9 @@ function findByText(text: string): Element | null {
     if (elText === normalised && isInteractiveLike(el) && usable(el)) return el;
   }
   const controls = Array.from(document.querySelectorAll<HTMLElement>('button, a, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="option"]'));
-  const counted = onlyCounted(controls, text, (el) => (el as HTMLElement).innerText ?? el.textContent ?? '');
+  const counted = onlyCounted(controls, text, (el) => (el as HTMLElement).innerText ?? el.textContent ?? '', usable);
   if (counted) return counted;
-  return onlyCard(document.querySelectorAll('button, a, [role="button"], [role="link"], [role="option"], [role="tab"], [role="menuitem"]'), text);
+  return onlyCard(document.querySelectorAll('button, a, [role="button"], [role="link"], [role="option"], [role="tab"], [role="menuitem"]'), text, usable);
 }
 
 function isInteractiveLike(el: HTMLElement): boolean {

@@ -8,7 +8,7 @@ const make = () => {
   const root = host.attachShadow({ mode: 'open' });
   const noop = () => {};
   const events = {
-    onAsk: noop, onStop: noop, onOpen: noop, onClose: vi.fn(), onStepNext: vi.fn(), onStepBack: noop, onFeedback: noop,
+    onAsk: noop, onStop: noop, onOpen: noop, onClose: vi.fn(), onStepNext: vi.fn(), onStepBack: noop, onStepResume: vi.fn(), onFeedback: noop,
   };
   const widget = new Widget(root, undefined, events);
   const $ = (sel: string) => root.querySelector(sel) as HTMLElement;
@@ -241,6 +241,44 @@ describe('a step with nothing to point at', () => {
     expect(missingName('Open the **Billing** tab.')).toBe('the **Billing** tab');
     expect(missingName('Scroll down a little.')).toBeNull();
     expect(missingQuestion('Scroll down a little.')).toBe("I can't find where to do this: Scroll down a little. Where is it?");
+  });
+});
+
+describe('a step they left partway', () => {
+  const left = { title: 'x', instruction: 'Looks like you left step 2 of 3.', stepIndex: 1, total: 3, found: false, paused: true };
+
+  it.each([['beside its control', 1024], ['in the panel on a phone', 390]])('asks in the panel, from a step shown %s', (_, width) => {
+    const before = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { value: width, configurable: true });
+    try {
+      const { widget, $, events } = make();
+      const el = document.createElement('button');
+      document.body.append(el);
+      widget.showStep({ title: 'x', instruction: 'Click **Save**.', stepIndex: 1, total: 3, found: true, anchor: el });
+      widget.showStep(left);
+      expect($('.sk-callout').hidden).toBe(true);
+      expect($('.sk-panel').hidden).toBe(false);
+      expect($('.sk-pause-text').textContent).toBe(left.instruction);
+      expect($('.sk-pause-text').getAttribute('role')).toBe('status');
+      // Only the question and its two answers.
+      for (const sel of ['.sk-step-text', '.sk-step-note', '.sk-step .sk-step-nav']) expect($(sel).hidden).toBe(true);
+      $('.sk-pause-go').click();
+      expect(events.onStepResume).toHaveBeenCalled();
+      $('.sk-pause-stop').click();
+      expect(events.onClose).toHaveBeenCalledTimes(1);
+      expect($('.sk-panel').hidden).toBe(true);
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { value: before, configurable: true });
+    }
+  });
+
+  it('goes back to the usual step once they are back', () => {
+    const { widget, $ } = make();
+    widget.showStep(left);
+    widget.showStep({ title: 'x', instruction: 'Click **Save**.', stepIndex: 1, total: 3, found: true });
+    expect($('.sk-step-pause').hidden).toBe(true);
+    expect($('.sk-step-text').hidden).toBe(false);
+    expect($('.sk-step .sk-step-nav').hidden).toBe(false);
   });
 });
 

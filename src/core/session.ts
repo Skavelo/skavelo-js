@@ -17,11 +17,23 @@ const TAB_KEY = '_sk_session';
 /** Matches the server's CONVERSATION_IDLE_MINUTES. */
 export const CONVERSATION_IDLE_MS = 30 * 60 * 1000;
 
+/**
+ * How far the visitor got with a step: its control has been on screen (reached), they then left it
+ * (paused), or they chose to be led back to it (returning). None: its control hasn't shown yet.
+ */
+export type StepPlace = 'reached' | 'paused' | 'returning';
+
 export interface SavedWalkthrough {
   payload: ShowPayload;
   stepIndex: number;
   /** The answer that started the walkthrough, rated when it finishes. */
   messageId?: string;
+  /** None in one saved before these existed: it picks up as if the step was just reached. */
+  place?: StepPlace;
+  /** The step's control was in a dialog. */
+  inDialog?: boolean;
+  /** They left a step partway, so nothing more is done for them. */
+  byHand?: boolean;
 }
 
 interface SavedConversation {

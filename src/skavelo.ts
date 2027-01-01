@@ -25,7 +25,8 @@ import {
 } from './core/offers';
 import { SessionStore } from './core/session';
 import { scanPage } from './core/dom-scanner';
-import { ShowMode } from './modes/show';
+import { isVisible } from './core/locator';
+import { ShowMode, type StartAt } from './modes/show';
 import { ShadowHost } from './ui/shadow-host';
 import { HighlightOverlay } from './ui/highlight';
 import { Widget, type HandoffOffer } from './ui/widget';
@@ -141,6 +142,7 @@ export class SkavelInstance {
       },
       onStepNext: () => this.advanceStep(),
       onStepBack: () => this.backStep(),
+      onStepResume: () => this.resumeStep(),
       onFeedback: (id, rating) => {
         this.feedback(id, rating).catch(() => {});
         // An unhelpful answer is the moment to offer a person.
@@ -150,7 +152,11 @@ export class SkavelInstance {
 
     this.widget.setVisitorName(this.cfg.user?.name);
     this.restoreSession();
-    this.stopWatchingUrl = watchUrl(() => this.applyTargeting());
+    this.stopWatchingUrl = watchUrl(() => {
+      this.applyTargeting();
+      // An address can change with nothing on the page changing yet.
+      this.onSettled();
+    });
     this.loadRemoteConfig(prefetched);
   }
 
@@ -497,7 +503,7 @@ export class SkavelInstance {
     clearTimeout(this.autoTimer);
     clearTimeout(this.leadTimer);
     cancelAnimationFrame(this.frame);
-    this.mutationObserver?.disconnect();
+    this.watchPage(false);
     this.highlight.destroy();
     this.cursor.destroy();
     this.widget.destroy();
@@ -720,6 +726,8 @@ export class SkavelInstance {
   /** With fill: the step Skavelo is about to do for the visitor, and on which control, so it's done once. */
   private autoStep = -1;
   private autoEl: Element | null = null;
+  /** The control the step pointed at when last drawn, if any. */
+  private shownFor: Element | null = null;
   /** When Skavelo last pressed a control for the visitor. */
   private autoAt = 0;
   private autoTimer = 0;
@@ -762,7 +770,7 @@ export class SkavelInstance {
     });
   }
 
-  private startWalkthrough(payload: ShowPayload, opts: { messageId?: string; startAt?: number } = {}) {
+  private startWalkthrough(payload: ShowPayload, opts: StartAt = {}) {
     this.showMode = new ShowMode(payload, this.session, (e) => this.emit(e), opts);
     this.watchPage(true);
     this.autoStep = -1;
@@ -773,10 +781,15 @@ export class SkavelInstance {
 
   private renderStep() {
     if (!this.showMode) return;
+    if (this.showMode.checkField()) {
+      this.finishWalkthrough();
+      return;
+    }
     const view = this.showMode.resolve();
     if (!view) return;
 
-    const filling = !!this.showMode.payload.fill && !this.autoPaused;
+    this.shownFor = view.el;
+    const filling = this.filling();
     if (view.el) {
       this.pointAt(view.el, filling);
       // A link to the step's page doesn't finish the step; the page it opens shows the step again.
@@ -785,15 +798,15 @@ export class SkavelInstance {
     } else {
       this.highlight.hide();
       this.cursorFor = null;
-      this.cursor.rest();
+      if (view.paused) this.hideCursor();
+      else this.cursor.rest();
       this.unwatchTarget();
-      // The control may be behind something an earlier step opens; look again once the wait is over.
-      const wait = this.showMode.msUntilRecheck();
-      if (wait > 0) {
-        clearTimeout(this.leadTimer);
-        this.leadTimer = window.setTimeout(() => this.renderStep(), wait + 50);
-      }
     }
+    // The control may be behind something an earlier step opens, or gone for good, and a field just
+    // changed may be about to go; look again once the wait is over, even if the page stays still.
+    const wait = view.el ? this.showMode.msUntilHeld() : this.showMode.msUntilRecheck();
+    clearTimeout(this.leadTimer);
+    if (wait > 0) this.leadTimer = window.setTimeout(() => this.renderStep(), wait + 50);
 
     const last = view.stepIndex === view.total - 1;
     this.widget.showStep({
@@ -806,9 +819,16 @@ export class SkavelInstance {
       total: view.total,
       found: !!view.el,
       anchor: view.el,
-      pending: !view.el && this.showMode.msUntilRecheck() > 0,
+      pending: !view.el && (!!view.waiting || wait > 0),
+      paused: view.paused,
     });
-    if (filling && view.el) this.doStepFor(view.el, view.stepIndex, last);
+    // Led back to something that was already opened once: if it's closed, the visitor closed it.
+    if (filling && view.el && !view.lead) this.doStepFor(view.el, view.stepIndex, last);
+  }
+
+  /** Whether Skavelo is doing the steps: asked to, and the visitor hasn't stepped back or left one. */
+  private filling(): boolean {
+    return !!this.showMode?.payload.fill && !this.autoPaused && !this.showMode.byHand;
   }
 
   /**
@@ -871,7 +891,8 @@ export class SkavelInstance {
       ? this.landing.then((ok) => ok && new Promise<boolean>((r) => { this.autoTimer = window.setTimeout(() => r(true), 250); }))
       : new Promise<boolean>((r) => { this.autoTimer = window.setTimeout(() => r(true), isField ? 450 : 650); });
     // Only if nothing moved on in the meantime.
-    const current = () => !!this.showMode && !this.autoPaused && this.showMode.currentStep() === step && el.isConnected;
+    const current = () =>
+      this.filling() && this.showMode?.currentStep() === step && this.shownFor === el && el.isConnected && isVisible(el);
     void ready.then(async (ok) => {
       if (!ok || !current()) return;
       await this.cursor.press();
@@ -895,6 +916,12 @@ export class SkavelInstance {
     } else {
       this.finishWalkthrough();
     }
+  }
+
+  /** Continue after a pause: leads back to the step they left. */
+  private resumeStep() {
+    this.showMode?.resume();
+    this.renderStep();
   }
 
   private backStep() {
@@ -979,11 +1006,14 @@ export class SkavelInstance {
     // A field's step ends on change, which fires as the field loses focus: often because the
     // visitor is pressing the next step's button, like Save. That click lands a moment later, so
     // the next step is watched straight away. After a click, the page gets a moment to change.
+    const el = this.watched?.el;
     const field = this.watched?.type === 'change';
     this.unwatchTarget();
-    if (this.showMode.advance()) {
-      if (field) this.renderStep();
-      else setTimeout(() => this.renderStep(), 300);
+    if (field && el) {
+      this.showMode.fieldDone(el);
+      this.renderStep();
+    } else if (this.showMode.advance(el)) {
+      setTimeout(() => this.renderStep(), 300);
     } else {
       this.finishWalkthrough();
     }
@@ -1013,6 +1043,7 @@ export class SkavelInstance {
     if (!on) {
       this.mutationObserver?.disconnect();
       this.mutationObserver = null;
+      document.removeEventListener('submit', this.onSubmit, true);
       document.removeEventListener('transitionend', this.onSettled, true);
       document.removeEventListener('animationend', this.onSettled, true);
       return;
@@ -1022,14 +1053,19 @@ export class SkavelInstance {
     // A drawer or menu that slides in changes nothing on the page when it arrives, so the step is
     // checked again once it has finished moving too.
     document.addEventListener('transitionend', this.onSettled, true);
+    document.addEventListener('submit', this.onSubmit, true);
     document.addEventListener('animationend', this.onSettled, true);
     this.mutationObserver.observe(document.documentElement, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['class', 'hidden', 'style', 'aria-hidden', 'open'],
+      attributeFilter: ['class', 'hidden', 'style', 'aria-hidden', 'inert', 'open'],
     });
   }
+
+  private onSubmit = (e: Event) => {
+    if (this.showMode?.formSent(e.target as Element)) this.finishWalkthrough();
+  };
 
   private onSettled = () => {
     if (!this.showMode) return;
@@ -1039,7 +1075,7 @@ export class SkavelInstance {
 
   private restoreSession() {
     const wt = this.session.getWalkthrough();
-    if (wt) this.startWalkthrough(wt.payload, { messageId: wt.messageId, startAt: wt.stepIndex });
+    if (wt) this.startWalkthrough(wt.payload, { ...wt, startAt: wt.stepIndex });
   }
 
   // ─── Event emitter ─────────────────────────────────────────────────────────

@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { alreadyHere, forScreen, locatorsOf, onPage, ShowMode, wayTo } from './show';
-import type { SessionStore } from '../core/session';
+import { alreadyHere, FIELD_HOLD_MS, forScreen, LEFT_AFTER_MS, locatorsOf, onPage, ShowMode, wayTo } from './show';
+import type { SavedWalkthrough, SessionStore } from '../core/session';
 import type { ShowStep } from '../types';
 
 // happy-dom has no layout; give every element a visible box.
@@ -406,5 +406,237 @@ describe('alreadyHere shortcuts', () => {
       { ...step('link', 'Acme'), pageUrlPattern: '/agents' },
     ];
     expect(alreadyHere(steps)).toBe(0);
+  });
+});
+
+describe('leaving a step partway', () => {
+  let saved: SavedWalkthrough | undefined;
+  let events: string[];
+  const session = { setWalkthrough: (w?: SavedWalkthrough) => { saved = w && structuredClone(w); } } as unknown as SessionStore;
+  const on = (s: ShowStep, extra: Partial<ShowStep> = {}): ShowStep => ({ ...s, pageUrlPattern: '/surveys', ...extra });
+  const steps = [on(step('link', 'Surveys')), on(step('button', 'New survey'), { opens: 'dialog' }), on(step('textbox', 'Name')), on(step('button', 'Create survey'))];
+  const nav = '<nav><a href="/surveys">Surveys</a></nav>';
+  const win = '<div role="dialog" id="w"><input aria-label="Name" id="name"><button id="create">Create survey</button></div>';
+  const begin = (startAt: number, list = steps, more = {}) =>
+    new ShowMode({ workflowId: 'w', steps: list }, session, (e) => events.push('stepIndex' in e && e.type === 'step_complete' ? `done ${e.stepIndex}` : e.type), { startAt, ...more });
+  /** What renderStep does: looks at a changed field, then at the step. */
+  const look = (mode: ShowMode) => (mode.checkField() ? null : mode.resolve());
+  const close = () => document.getElementById('w')!.remove();
+  const reopen = () => document.body.insertAdjacentHTML('beforeend', win);
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    events = [];
+    history.replaceState(null, '', '/surveys');
+    window.matchMedia = ((q: string) => ({ matches: false, media: q })) as unknown as typeof window.matchMedia;
+    Element.prototype.getBoundingClientRect = function (this: Element) {
+      const size = this.closest('[hidden]') ? 0 : 30;
+      return { x: 0, y: 0, left: 0, top: 0, right: size, bottom: size, width: size, height: size, toJSON: () => ({}) } as DOMRect;
+    };
+    document.body.innerHTML = `${nav}<button id="new">New survey</button>${win}`;
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it('waits out a redraw, then pauses, and picks up when the control is back', () => {
+    const mode = begin(3);
+    expect(look(mode)?.el?.id).toBe('create');
+    vi.advanceTimersByTime(5000);
+    close();
+    expect(look(mode)).toMatchObject({ el: null, instruction: 'Click **Create survey**.' });
+    // There's something to wait for, so the widget looks again even if the page stays still.
+    expect(mode.msUntilRecheck()).toBe(LEFT_AFTER_MS);
+    vi.advanceTimersByTime(LEFT_AFTER_MS - 100);
+    expect(look(mode)?.paused).toBeUndefined();
+    reopen();
+    expect(look(mode)?.el?.id).toBe('create');
+    close();
+    look(mode);
+    vi.advanceTimersByTime(LEFT_AFTER_MS);
+    expect(look(mode)).toMatchObject({ el: null, paused: true, stepIndex: 3 });
+    expect(mode.msUntilRecheck()).toBe(0);
+    reopen();
+    expect(look(mode)?.el?.id).toBe('create');
+    expect(mode.byHand).toBe(true);
+  });
+
+  it.each([
+    ['a menu', 'menuitem', '<div role="menu" id="w"><div role="menuitem">Rename</div></div>'],
+    ['a tab', 'button', '<div role="tabpanel" id="w"><button>Rename</button></div>'],
+    ['a drawer with no role', 'button', '<div id="w"><button>Rename</button></div>'],
+  ])('pauses when %s is hidden', (_, role, html) => {
+    document.body.innerHTML = nav + html;
+    const mode = begin(1, [steps[0], on(step(role, 'Rename'))]);
+    expect(look(mode)?.el?.textContent).toBe('Rename');
+    document.getElementById('w')!.hidden = true;
+    look(mode);
+    vi.advanceTimersByTime(LEFT_AFTER_MS);
+    expect(look(mode)?.paused).toBe(true);
+  });
+
+  it('remembers across a page load that the step was reached, and where', () => {
+    look(begin(3));
+    expect(saved).toMatchObject({ stepIndex: 3, place: 'reached', inDialog: true });
+    // The page has its own button with that name, and the window is closed after the load.
+    document.body.innerHTML = `${nav}<button id="twin">Create survey</button>`;
+    const mode = begin(3, steps, saved);
+    expect(look(mode)?.el).toBeNull();
+    vi.advanceTimersByTime(mode.msUntilRecheck());
+    expect(look(mode)?.paused).toBe(true);
+    expect(look(begin(3, steps, saved))?.paused).toBe(true);
+    mode.resume();
+    // Led back across page loads too, not paused again.
+    expect(look(begin(3, steps, saved))?.paused).toBeUndefined();
+    expect(saved).toMatchObject({ place: 'returning', byHand: true });
+  });
+
+  it("doesn't point at a same-named button while a dialog that leaves the page unmarked is open", () => {
+    document.body.innerHTML = `<button id="twin">Create survey</button>${win.replace('id="w"', 'id="w" aria-modal="true"')}`;
+    expect(look(begin(3))?.el?.id).toBe('create');
+  });
+
+  it('waits behind a dialog that opens over the control, without pausing', () => {
+    const mode = begin(3);
+    look(mode);
+    document.getElementById('w')!.setAttribute('aria-hidden', 'true');
+    document.body.insertAdjacentHTML('beforeend', '<div role="alertdialog" id="ask"><button>Keep editing</button></div>');
+    look(mode);
+    vi.advanceTimersByTime(10_000);
+    expect(look(mode)).toMatchObject({ el: null, waiting: true });
+    document.getElementById('ask')!.remove();
+    document.getElementById('w')!.removeAttribute('aria-hidden');
+    expect(look(mode)?.el?.id).toBe('create');
+  });
+
+  it('keeps pointing while a list opened from the dialog hides the rest of the page', () => {
+    const mode = begin(3);
+    look(mode);
+    document.getElementById('w')!.setAttribute('aria-hidden', 'true');
+    document.body.insertAdjacentHTML('beforeend', '<div role="listbox"><div role="option">Weekly</div></div>');
+    vi.advanceTimersByTime(10_000);
+    expect(look(mode)?.el?.id).toBe('create');
+  });
+
+  it("doesn't take a menu closing behind the link they chose for leaving the next step", () => {
+    document.body.innerHTML = '<div id="w"><button id="a">Settings</button><button id="b">Billing</button></div>';
+    const mode = begin(0, [on(step('button', 'Settings')), on(step('button', 'Billing'))]);
+    look(mode);
+    mode.advance(document.getElementById('a')!);
+    expect(look(mode)?.el?.id).toBe('b');
+    vi.advanceTimersByTime(200);
+    document.getElementById('w')!.hidden = true;
+    look(mode);
+    vi.advanceTimersByTime(5000);
+    expect(look(mode)?.paused).toBeUndefined();
+  });
+
+  describe('closed before its control was seen', () => {
+    it('leads back to the button that opened it', () => {
+      close();
+      const mode = begin(1);
+      mode.advance(document.getElementById('new')!);
+      expect(look(mode)?.el).toBeNull();
+      vi.advanceTimersByTime(1100);
+      expect(look(mode)).toMatchObject({ lead: true, instruction: 'First, click **New survey**.' });
+    });
+
+    it("pauses when that button isn't on screen, and only goes further back on Continue", () => {
+      document.body.innerHTML = '<nav><button id="old">Surveys menu</button></nav><div id="m"><button id="new">New survey</button></div>';
+      const mode = begin(1, [on(step('button', 'Surveys menu')), ...steps.slice(1)]);
+      mode.advance(document.getElementById('new')!);
+      document.getElementById('m')!.remove();
+      look(mode);
+      vi.advanceTimersByTime(1100);
+      expect(look(mode)?.el).toBeNull();
+      vi.advanceTimersByTime(mode.msUntilRecheck());
+      expect(look(mode)?.paused).toBe(true);
+      mode.resume();
+      expect(look(mode)).toMatchObject({ lead: true, stepIndex: 2 });
+      expect(look(mode)?.el?.id).toBe('old');
+    });
+
+    it("isn't matched to the button that opened it, when both have the same name", () => {
+      close();
+      const same = [on(step('button', 'New survey'), { opens: 'dialog' }), on(step('button', 'New survey'))];
+      const mode = begin(0, same);
+      mode.advance(document.getElementById('new')!);
+      expect(look(mode)?.el).toBeNull();
+      vi.advanceTimersByTime(1100);
+      expect(look(mode)?.lead).toBe(true);
+    });
+  });
+
+  it('never leads to a link for the page they are on', () => {
+    document.body.innerHTML = nav;
+    const mode = begin(1, [steps[0], on(step('button', 'Export'))]);
+    vi.advanceTimersByTime(5000);
+    // Nothing was closed: the control just can't be found, and the step says so.
+    expect(look(mode)).toMatchObject({ el: null, instruction: 'Click **Export**.' });
+    expect(look(mode)?.paused).toBeUndefined();
+  });
+
+  describe('a changed field', () => {
+    const field = () => document.getElementById('name')!;
+
+    it('is done once it has stayed a moment', () => {
+      const mode = begin(2);
+      look(mode);
+      mode.fieldDone(field());
+      expect(look(mode)?.el?.id).toBe('create');
+      expect(events).not.toContain('done 2');
+      // A page load now goes back to the field.
+      expect(saved?.stepIndex).toBe(2);
+      vi.advanceTimersByTime(FIELD_HOLD_MS);
+      look(mode);
+      expect(events).toContain('done 2');
+      expect(saved?.stepIndex).toBe(3);
+    });
+
+    it("isn't done when it goes away with the window", () => {
+      const mode = begin(2);
+      look(mode);
+      mode.fieldDone(field());
+      look(mode);
+      close();
+      look(mode);
+      vi.advanceTimersByTime(mode.msUntilRecheck());
+      expect(look(mode)).toMatchObject({ paused: true, stepIndex: 2 });
+      expect(events).not.toContain('done 2');
+      mode.abandon();
+      expect(events).toContain('walkthrough_abandon');
+    });
+
+    it('is done when it gives way to the next step, like a form that moves on by itself', () => {
+      const mode = begin(2);
+      look(mode);
+      mode.fieldDone(field());
+      field().remove();
+      expect(look(mode)?.el?.id).toBe('create');
+      expect(events).toContain('done 2');
+    });
+
+    it('on the last step, finishes only if it stayed or its form was sent', () => {
+      const last = steps.slice(0, 3);
+      const stayed = begin(2, last);
+      look(stayed);
+      stayed.fieldDone(field());
+      expect(stayed.checkField()).toBe(false);
+      vi.advanceTimersByTime(FIELD_HOLD_MS);
+      expect(stayed.checkField()).toBe(true);
+
+      const sent = begin(2, last);
+      look(sent);
+      sent.fieldDone(field());
+      expect(sent.formSent(document.getElementById('w')!)).toBe(true);
+
+      events = [];
+      const cancelled = begin(2, last);
+      look(cancelled);
+      cancelled.fieldDone(field());
+      close();
+      look(cancelled);
+      vi.advanceTimersByTime(LEFT_AFTER_MS);
+      expect(look(cancelled)?.paused).toBe(true);
+      expect(events).not.toContain('walkthrough_complete');
+    });
   });
 });
