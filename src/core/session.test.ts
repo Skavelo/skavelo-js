@@ -50,4 +50,11 @@ describe('SessionStore', () => {
     sessionStorage.clear();
     expect(new SessionStore('a').getWalkthrough()).toBeNull();
   });
+
+  it('loads a walkthrough saved before it kept how far a step got', () => {
+    sessionStorage.setItem('_sk_session', JSON.stringify({ agentId: 'a', walkthrough: { payload: { steps: [] }, stepIndex: 1 } }));
+    const saved = new SessionStore('a').getWalkthrough();
+    expect(saved?.stepIndex).toBe(1);
+    expect(saved?.place).toBeUndefined();
+  });
 });

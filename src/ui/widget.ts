@@ -449,6 +449,8 @@ const WIDGET_CSS = `
   .sk-step-text strong { font-weight: 600; }
   .sk-step-details { margin-top: 6px; font-size: 13.5px; line-height: 1.5; color: var(--sk-text-2); }
   .sk-step-note { margin-top: 10px; padding: 10px 12px; border-radius: 10px; background: var(--sk-subtle); font-size: 13.5px; line-height: 1.5; color: var(--sk-text-2); }
+  .sk-step-pause { padding-bottom: 12px; }
+  .sk-pause-text { font-size: 15px; line-height: 1.55; }
   .sk-note-text strong { font-weight: 600; color: var(--sk-text); }
   .sk-note-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
   .sk-note-btn { padding: 5px 10px; border: 1px solid var(--sk-line); border-radius: 8px; background: var(--sk-surface); font-size: 13px; color: var(--sk-text); }
@@ -811,6 +813,8 @@ export interface WidgetEvents {
   onClose: () => void;
   onStepNext: () => void;
   onStepBack: () => void;
+  /** Continue, on a step they left partway. */
+  onStepResume?: () => void;
   onFeedback: (messageId: string, rating: FeedbackRating) => void;
   /** The visitor is about to ask: pointing at the widget, focusing it or typing. */
   onIntent?: () => void;
@@ -834,6 +838,8 @@ export interface StepDisplay {
   anchor?: Element | null;
   /** The control isn't there yet, and it's too soon to say it can't be found (the page may still be changing). */
   pending?: boolean;
+  /** They left the step partway: the instruction asks whether to go on, with Continue and Stop. */
+  paused?: boolean;
 }
 
 /** Below this width a callout would cover most of the screen, so steps stay in the panel. */
@@ -1018,6 +1024,13 @@ export class Widget {
                 <button class="sk-note-btn sk-note-ask" type="button">Ask about it</button>
               </div>
             </div>
+            <div class="sk-step-pause" hidden>
+              <div class="sk-pause-text" role="status"></div>
+              <div class="sk-note-actions">
+                <button class="sk-note-btn sk-pause-go" type="button">Continue</button>
+                <button class="sk-note-btn sk-pause-stop" type="button">Stop</button>
+              </div>
+            </div>
             <div class="sk-step-nav">
               <span class="sk-stepmark" aria-hidden="true"></span>
               <span class="sk-count"></span>
@@ -1095,6 +1108,9 @@ export class Widget {
       this.askInput.focus();
     });
     $('.sk-next').addEventListener('click', () => this.events.onStepNext());
+    $('.sk-pause-go').addEventListener('click', () => this.events.onStepResume?.());
+    // The same as closing the panel, which ends a walkthrough.
+    $('.sk-pause-stop').addEventListener('click', () => this.close());
     $('.sk-intro-start').addEventListener('click', () => this.answerIntro(true));
     $('.sk-intro-later').addEventListener('click', () => this.answerIntro(false));
     // Pointing at a suggestion, focusing the input or typing usually comes seconds before a question.
@@ -1670,14 +1686,23 @@ export class Widget {
     this.introEl.hidden = true;
     const heading = this.stepEl.querySelector('.sk-step-heading') as HTMLElement;
     heading.textContent = step.heading ?? '';
-    heading.hidden = !step.heading;
-    (this.stepEl.querySelector('.sk-step-text') as HTMLElement).innerHTML = renderText(step.instruction);
+    heading.hidden = !step.heading || !!step.paused;
+    const text = this.stepEl.querySelector('.sk-step-text') as HTMLElement;
+    text.innerHTML = renderText(step.instruction);
+    text.hidden = !!step.paused;
+    const pause = this.stepEl.querySelector('.sk-step-pause') as HTMLElement;
+    pause.hidden = !step.paused;
+    const pauseText = pause.querySelector('.sk-pause-text') as HTMLElement;
+    // Redrawn on every page change; rewriting the same text would have it read out again.
+    const asks = step.paused ? step.instruction : '';
+    if (pauseText.textContent !== asks) pauseText.textContent = asks;
+    (this.stepEl.querySelector('.sk-step-nav') as HTMLElement).hidden = !!step.paused;
     const details = this.stepEl.querySelector('.sk-step-details') as HTMLElement;
     details.innerHTML = step.details ? renderText(step.details) : '';
-    details.hidden = !step.details;
+    details.hidden = !step.details || !!step.paused;
     // Nothing to point at, here or through an earlier step: say so, and offer a way forward.
     const note = this.stepEl.querySelector('.sk-step-note') as HTMLElement;
-    note.hidden = step.found || !!step.pending;
+    note.hidden = step.found || !!step.pending || !!step.paused;
     if (!step.found) {
       const what = missingName(step.instruction);
       (note.querySelector('.sk-note-text') as HTMLElement).innerHTML =
@@ -1702,6 +1727,11 @@ export class Widget {
       clearTimeout(this.calloutGrace);
       this.calloutGrace = 0;
       this.placeStep('callout');
+    } else if (step.paused) {
+      // Nothing to stand beside, and a question to answer: always in the panel.
+      clearTimeout(this.calloutGrace);
+      this.calloutGrace = 0;
+      this.placeStep('panel');
     } else if (step.pending && !this.stepInPanel && this.calloutFits()) {
       // Too soon to tell: keep whatever is showing, without pointing anywhere.
       this.callout.style.visibility = 'hidden';
